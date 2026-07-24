@@ -934,8 +934,12 @@ class RoutedMoE(nnx.Module):
       sequence_length,
       use_custom_sort_vjp=True,
       group_sizes=None,
+      return_selected_outputs=False,
   ):
     """Unpermute tokens to original order and combine weights."""
+
+    if return_selected_outputs and self.config.use_ring_of_experts:
+      raise ValueError("return_selected_outputs is not qualified for ring of experts")
 
     if self.config.use_ragged_sort and self.config.use_ring_of_experts:
       local_num_experts = self.config.num_experts // self.get_expert_parallelism_size()
@@ -961,14 +965,15 @@ class RoutedMoE(nnx.Module):
     else:
       unsort_intermediate = _sort_activations(
           intermediate,
-          jnp.argsort(sorted_selected_experts),
+          RoutedMoE._invert_permutation(sorted_selected_experts),
           use_custom_sort_vjp,
       )
       reshaped_weights = jnp.reshape(weights, (-1, self.num_experts_per_tok))
-      reshaped_intermediate = jnp.reshape(
+      selected_outputs = jnp.reshape(
           unsort_intermediate,
           (reshaped_weights.shape[0], self.num_experts_per_tok, -1),
       )
+      reshaped_intermediate = selected_outputs
       with jax.named_scope("weight_sum"):
         matmul_precision = jax.lax.Precision(self.config.matmul_precision)
         if self.config.decoder_block == ctypes.DecoderBlockType.LLAMA4:
@@ -983,7 +988,79 @@ class RoutedMoE(nnx.Module):
             reshaped_weights,
             precision=matmul_precision,
         )
-    return output.reshape(batch_size, sequence_length, -1).astype(self.dtype)
+    output = output.reshape(batch_size, sequence_length, -1).astype(self.dtype)
+    if return_selected_outputs:
+      selected_outputs = selected_outputs.reshape(
+          batch_size, sequence_length, self.num_experts_per_tok, -1
+      ).astype(self.dtype)
+      return output, selected_outputs
+    return output
+
+  @staticmethod
+  def _linear_local_sort_indices(
+      all_shard_local_sizes: jax.Array,
+      buffer_size: int,
+  ) -> tuple[jax.Array, jax.Array]:
+    """Build the sender-major to expert-major permutation in O(buffer).
+
+    ``ragged_all_to_all`` lays out received rows by sender and, within each
+    sender, by local expert. GMM consumes those rows grouped first by local
+    expert and then by sender. The small traffic-count matrix therefore
+    defines the permutation exactly; sorting one repeated expert ID for every
+    row in the worst-case ragged buffer is unnecessary.
+
+    Counts are prefix-truncated to ``buffer_size`` to preserve the existing
+    deterministic finite-capacity behavior. The padded tail maps to itself.
+    """
+    sender_count, local_expert_count = all_shard_local_sizes.shape
+    pair_count = sender_count * local_expert_count
+    counts_sender_expert = all_shard_local_sizes.reshape(-1)
+
+    input_ends = jnp.minimum(jnp.cumsum(counts_sender_expert), buffer_size)
+    input_starts_with_end = jnp.concatenate(
+        [jnp.zeros((1,), dtype=input_ends.dtype), input_ends]
+    )
+    effective_counts_sender_expert = jnp.diff(input_starts_with_end)
+    effective_counts = effective_counts_sender_expert.reshape(
+        sender_count, local_expert_count
+    )
+    counts_expert_sender = jnp.transpose(effective_counts).reshape(-1)
+
+    input_starts = input_starts_with_end[:-1]
+    output_ends = jnp.cumsum(counts_expert_sender)
+    output_starts = jnp.concatenate(
+        [jnp.zeros((1,), dtype=output_ends.dtype), output_ends[:-1]]
+    )
+    valid_end = output_ends[-1]
+
+    output_pairs = jnp.repeat(
+        jnp.arange(pair_count, dtype=counts_sender_expert.dtype),
+        counts_expert_sender,
+        total_repeat_length=buffer_size,
+    )
+    output_positions = jnp.arange(
+        buffer_size, dtype=counts_sender_expert.dtype
+    )
+    within_pair = output_positions - output_starts[output_pairs]
+    output_experts = jnp.floor_divide(output_pairs, sender_count)
+    output_senders = jnp.mod(output_pairs, sender_count)
+    input_pairs = output_senders * local_expert_count + output_experts
+    sorted_indices = input_starts[input_pairs] + within_pair
+
+    valid = output_positions < valid_end
+    sorted_indices = jnp.where(valid, sorted_indices, output_positions)
+    sorted_expert_ids = jnp.where(
+        valid,
+        output_experts,
+        jnp.maximum(local_expert_count - 1, 0),
+    )
+    return sorted_indices, sorted_expert_ids
+
+  @staticmethod
+  def _invert_permutation(indices: jax.Array) -> jax.Array:
+    """Return an O(n) inverse for a one-dimensional permutation."""
+    positions = jnp.arange(indices.shape[0], dtype=indices.dtype)
+    return jnp.zeros_like(indices).at[indices].set(positions)
 
   @staticmethod
   def local_permute(
@@ -1066,10 +1143,18 @@ class RoutedMoE(nnx.Module):
     # In this case the `input` data has been received from the batch shards and
     # needs to be reorganized in order of local Expert IDs.
     else:
-      base_indices = jnp.mod(jnp.arange(local_sizes.shape[0]), local_expert_size)
-      expert_indices = jnp.repeat(base_indices, local_sizes, total_repeat_length=inputs.shape[0])
+      if use_ragged_sort:
+        sorted_indices, sorted_experts_ids = RoutedMoE._linear_local_sort_indices(
+            all_shard_local_sizes,
+            inputs.shape[0],
+        )
+      else:
+        base_indices = jnp.mod(jnp.arange(local_sizes.shape[0]), local_expert_size)
+        expert_indices = jnp.repeat(base_indices, local_sizes, total_repeat_length=inputs.shape[0])
 
-    sorted_indices = jnp.argsort(expert_indices)
+    if is_offset or not use_ragged_sort:
+      sorted_indices = jnp.argsort(expert_indices)
+      sorted_experts_ids = expert_indices[sorted_indices]
     if use_ragged_sort:
       # Only the first `valid_end` rows of `inputs` carry actual tokens for
       # this shard (`local_group_size.sum()`), the remainder is padding from
@@ -1079,7 +1164,6 @@ class RoutedMoE(nnx.Module):
       sorted_inputs = a2a_ragged_sort(inputs, sorted_indices, valid_end)
     else:
       sorted_inputs = _sort_activations(inputs, sorted_indices, use_custom_sort_vjp)
-    sorted_experts_ids = expert_indices[sorted_indices]
     return (
         sorted_inputs,
         sorted_indices,
@@ -1229,6 +1313,7 @@ class RoutedMoE(nnx.Module):
       w1_bias,
       wo_bias,
       input_ids=None,
+      return_selected_outputs=False,
   ):
     """Perform sparse matrix multiplication of inputs and Experts."""
 
@@ -1717,7 +1802,9 @@ class RoutedMoE(nnx.Module):
           valid_end = jnp.sum(routing.group_sizes).astype(jnp.int32)
           local_output = a2a_ragged_unsort(
               intermediate_output,
-              jnp.argsort(route_metadata.local_sorted_indices),  # pylint: disable=undefined-variable
+              RoutedMoE._invert_permutation(
+                  route_metadata.local_sorted_indices  # pylint: disable=undefined-variable
+              ),
               valid_end,
           )
         else:
@@ -1761,6 +1848,18 @@ class RoutedMoE(nnx.Module):
           axis_name=self._expert_parallelism_name,
       )
 
+    sparse_out_specs = (
+        self._logical_to_mesh_axes((batch_logical_axis, "activation_norm_length", "activation_embed")),
+        P(),  # Handle None or replicate the output
+        P(),  # Handle None or replicate the output
+    )
+    if return_selected_outputs:
+      sparse_out_specs += (
+          self._logical_to_mesh_axes(
+              (batch_logical_axis, "activation_norm_length", None, "activation_embed")
+          ),
+      )
+
     @functools.partial(
         jax.shard_map,
         mesh=self.mesh,
@@ -1777,11 +1876,7 @@ class RoutedMoE(nnx.Module):
             decoder_tokens_pspec,
             P(),  # Replicate the input key
         ),
-        out_specs=(
-            self._logical_to_mesh_axes((batch_logical_axis, "activation_norm_length", "activation_embed")),
-            P(),  # Handle None or replicate the output
-            P(),  # Handle None or replicate the output
-        ),
+        out_specs=sparse_out_specs,
         check_vma=self.config.check_vma,
     )
     def sparse_matmul_route_and_compute(
@@ -1858,8 +1953,12 @@ class RoutedMoE(nnx.Module):
           sequence_length=sequence_length,
           use_custom_sort_vjp=self.config.use_custom_sort_vjp,
           group_sizes=routing.group_sizes,
+          return_selected_outputs=return_selected_outputs,
       )
 
+      if return_selected_outputs:
+        output, selected_outputs = output
+        return output, routing.lb_loss, routing.bias_updates, selected_outputs
       return output, routing.lb_loss, routing.bias_updates
 
     if self.config.moe_fsdp_use_two_stage_all_gather:
@@ -2561,7 +2660,11 @@ class RoutedMoE(nnx.Module):
       input_ids: jax.Array | None = None,
       gate_inputs: jax.Array | None = None,
       out_sharding: NamedSharding | None = None,
-  ) -> tuple[jax.Array, Optional[jax.Array], Optional[jax.Array]]:
+      return_selected_outputs: bool = False,
+  ) -> (
+      tuple[jax.Array, Optional[jax.Array], Optional[jax.Array]]
+      | tuple[jax.Array, Optional[jax.Array], Optional[jax.Array], jax.Array]
+  ):
     """Executes the routed MoE block.
 
     Args:
@@ -2570,12 +2673,40 @@ class RoutedMoE(nnx.Module):
         in DeepSeek V4's early MoE layers. If None, routing relies purely on `gate_inputs` or `inputs`.
       gate_inputs: Optional alternate inputs to feed into the routing gate.
       out_sharding: Optional sharding specification for the output.
+      return_selected_outputs: Return each selected expert's raw output before
+        router weighting. This auxiliary path is qualified only for Gemma 4's
+        dropless, non-ring sparse path with tensor parallelism 1.
 
     Returns:
       A tuple containing the MoE output, the load balance loss (if applicable),
-      and any routed bias updates.
+      and any routed bias updates. When ``return_selected_outputs`` is true, a
+      fourth array with shape ``[batch, sequence, top_k, hidden]`` is returned.
     """
     cfg = self.config
+    if return_selected_outputs:
+      unsupported = []
+      if cfg.decoder_block != ctypes.DecoderBlockType.GEMMA4:
+        unsupported.append("decoder_block is not Gemma 4")
+      if cfg.attention == "vllm_rpa":
+        unsupported.append("fused-vLLM attention")
+      if not cfg.sparse_matmul:
+        unsupported.append("dense MoE")
+      if cfg.use_ring_of_experts:
+        unsupported.append("ring of experts")
+      if cfg.ragged_buffer_factor > 0.0:
+        unsupported.append("potentially truncating ragged buffer")
+      if self.get_tensor_parallelism_size() != 1:
+        unsupported.append("tensor parallelism != 1")
+      if self.is_hash_routing:
+        unsupported.append("hash routing")
+      if quantizations.in_serve_mode(self.quant):
+        unsupported.append("serving quantization")
+      if unsupported:
+        raise ValueError(
+            "return_selected_outputs=True is not qualified for this routed MoE path: "
+            + ", ".join(unsupported)
+        )
+
     inputs = inputs.astype(cfg.dtype)
     gate_dtype = jnp.float32 if cfg.float32_gate_logits else cfg.dtype
     routing_inputs = inputs if gate_inputs is None else gate_inputs.astype(gate_dtype)
@@ -2633,9 +2764,22 @@ class RoutedMoE(nnx.Module):
             w1_bias,
             wo_bias,
         )
-      output, lb_loss, bias_updates = self.sparse_matmul(
-          inputs, gate_logits, pre_bias_logits, w0_kernel, w1_kernel, wo_kernel, w0_bias, w1_bias, wo_bias, input_ids
+      sparse_result = self.sparse_matmul(
+          inputs,
+          gate_logits,
+          pre_bias_logits,
+          w0_kernel,
+          w1_kernel,
+          wo_kernel,
+          w0_bias,
+          w1_bias,
+          wo_bias,
+          input_ids,
+          return_selected_outputs=return_selected_outputs,
       )
+      if return_selected_outputs:
+        return sparse_result
+      output, lb_loss, bias_updates = sparse_result
     else:
       output, lb_loss, bias_updates = self.dense_matmul(
           inputs, gate_logits, pre_bias_logits, w0_kernel, w1_kernel, wo_kernel, w0_bias, w1_bias, wo_bias, input_ids
