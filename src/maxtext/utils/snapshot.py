@@ -155,7 +155,8 @@ class Snapshotter(BaseSnapshotter):
         if not isinstance(x, jax.Array):
             return x
         spec = x.sharding.spec
-        if not spec:
+        replica_axis = x.sharding.mesh.axis_names[self.replica_axis_index]
+        if replica_axis not in spec:
             for shard in x.addressable_shards:
                 try:
                     jax.block_until_ready(shard.data)
