@@ -93,47 +93,44 @@ class Snapshotter(BaseSnapshotter):
     return super().save(step, state, **kwargs)
 
   def load(self, abstract_state: Any, *, reset_snapshot_state: bool = True) -> Any:
-    """Move arrays from workers onto TPU devices supporting non-uniform meshes."""
     import jax
     from pathwaysutils.experimental import concatenate_by_mesh_axis, split_by_mesh_axis
-    
+
+    original_abstract_state = abstract_state
+
+    def is_prng_key(arr):
+      return type(arr).__name__ == 'PRNGKeyArray'
+
+    def unwrap_prng(arr):
+      return jax.random.key_data(arr) if is_prng_key(arr) else arr
+
+    abstract_state = jax.tree.map(unwrap_prng, abstract_state)
     abstract_state = shard_single_device_arrays(abstract_state)
-    
+
     with self._lock:
       if self._latest_snapshot is None:
         raise RuntimeError("No snapshots available to restore from.")
       pinned_state, step = self._latest_snapshot
 
-    def is_prng_key(arr):
-      return type(arr).__name__ == 'PRNGKeyArray'
+    pinned_state = jax.tree.map(unwrap_prng, pinned_state)
 
     def is_replica_active(arr, idx):
       try:
-        data = jax.random.key_data(arr) if is_prng_key(arr) else arr
-        jax.block_until_ready(data)
+        jax.block_until_ready(arr)
         return True
-      except BaseException as e:
+      except BaseException:
         return False
 
     def get_active_pytree(x):
       mesh_axis_name = x.sharding.mesh.axis_names[self.replica_axis_index]
-      import jax.random
-      data = jax.random.key_data(x) if is_prng_key(x) else x
-      all_replicas = split_by_mesh_axis.split_by_mesh_axis(data, mesh_axis_name)
-        
+      all_replicas = split_by_mesh_axis.split_by_mesh_axis(x, mesh_axis_name)
       active_replicas = []
       for i, replica in enumerate(all_replicas):
         if is_replica_active(replica, i):
           active_replicas.append(replica)
       if not active_replicas:
         raise RuntimeError("No active replicas found.")
-      reconstructed = concatenate_by_mesh_axis.concatenate_by_mesh_axis(active_replicas, mesh_axis_name)
-      if is_prng_key(x):
-          return jax.random.wrap_key_data(reconstructed, dtype=x.dtype)
-      return reconstructed
-
-    def is_shardable_array(x):
-      return isinstance(x, jax.Array) or is_prng_key(x)
+      return concatenate_by_mesh_axis.concatenate_by_mesh_axis(active_replicas, mesh_axis_name)
 
     with _identity_jit_block_until_ready_context():
       pinned_state_for_map = pinned_state
@@ -146,23 +143,22 @@ class Snapshotter(BaseSnapshotter):
           else:
             popped_keys[k] = pinned_state[k]
 
-      # Map over pinned state to get active parts
       def _process_array(kp, x):
-        if not is_shardable_array(x):
+        if not isinstance(x, jax.Array):
             return x
-            
+
         try:
             sharding = x.sharding
             spec = sharding.spec
         except BaseException:
             sharding = None
             spec = None
-            
+
         if sharding is not None and spec is not None:
             replica_axis = sharding.mesh.axis_names[self.replica_axis_index]
             if replica_axis not in spec:
-                return x  # Native Orbax bypass: return the raw array. device_put gracefully uses the surviving local buffer.
-                
+                return x
+
         return get_active_pytree(x)
 
       active_state = jax.tree_util.tree_map_with_path(
@@ -171,7 +167,7 @@ class Snapshotter(BaseSnapshotter):
       )
 
       def _device_put_pinned(x, abs_x):
-        if is_shardable_array(x):
+        if isinstance(x, jax.Array):
           try:
               sharding = abs_x.sharding
               sharding = sharding.with_memory_kind("pinned_host")
@@ -183,7 +179,7 @@ class Snapshotter(BaseSnapshotter):
       host_target_state = jax.tree.map(_device_put_pinned, active_state, abstract_state)
 
       def _device_put_to_device(x, abs_x):
-        if is_shardable_array(x):
+        if isinstance(x, jax.Array):
           try:
               sharding = abs_x.sharding
               sharding = sharding.with_memory_kind(None)
@@ -198,6 +194,14 @@ class Snapshotter(BaseSnapshotter):
       if popped_keys and isinstance(restored_state, dict):
         for k, v in popped_keys.items():
           restored_state[k] = v
+
+    def rewrap_prng(restored_x, orig_abs_x):
+      import jax.random
+      if is_prng_key(orig_abs_x):
+        return jax.random.wrap_key_data(restored_x, dtype=orig_abs_x.dtype)
+      return restored_x
+
+    restored_state = jax.tree.map(rewrap_prng, restored_state, original_abstract_state)
 
     if reset_snapshot_state:
       with self._lock:
