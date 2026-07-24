@@ -121,20 +121,15 @@ class Snapshotter(BaseSnapshotter):
 
     pinned_state = jax.tree.map(unwrap_prng, pinned_state)
 
-    def is_replica_active(arr, idx):
-      try:
-        jax.block_until_ready(arr)
-        return True
-      except BaseException as e:
-        print(f"DEBUG: Replica {idx} failed block_until_ready with: {e}", flush=True)
-        return False
+    from maxtext.utils import elastic_utils
+    active_slices = elastic_utils.live_slice_indices(None)
 
     def get_active_pytree(x):
       mesh_axis_name = x.sharding.mesh.axis_names[self.replica_axis_index]
       all_replicas = split_by_mesh_axis.split_by_mesh_axis(x, mesh_axis_name)
       active_replicas = []
       for i, replica in enumerate(all_replicas):
-        if is_replica_active(replica, i):
+        if i in active_slices:
           active_replicas.append(replica)
       if not active_replicas:
         raise RuntimeError("No active replicas found.")
@@ -158,11 +153,9 @@ class Snapshotter(BaseSnapshotter):
         replica_axis = x.sharding.mesh.axis_names[self.replica_axis_index]
         if replica_axis not in spec:
             for shard in x.addressable_shards:
-                try:
-                    jax.block_until_ready(shard.data)
+                shard_slice = shard.device.slice_index if hasattr(shard.device, "slice_index") else 0
+                if shard_slice in active_slices:
                     return shard.data
-                except Exception:
-                    pass
             raise RuntimeError("No live shards found for fully replicated array!")
         return get_active_pytree(x)
 
