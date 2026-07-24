@@ -89,6 +89,13 @@ class Snapshotter(BaseSnapshotter):
 
   def save(self, step: int, state: Any, **kwargs) -> bool:
     """Saves state after ensuring all single device arrays are sharded onto one-device-per-live-slice mesh."""
+    import jax
+    def is_prng_key(arr):
+      return type(arr).__name__ == 'PRNGKeyArray'
+    def unwrap_prng(arr):
+      return jax.random.key_data(arr) if is_prng_key(arr) else arr
+
+    state = jax.tree.map(unwrap_prng, state)
     state = shard_single_device_arrays(state)
     return super().save(step, state, **kwargs)
 
