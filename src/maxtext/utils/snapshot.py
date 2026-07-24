@@ -154,10 +154,15 @@ class Snapshotter(BaseSnapshotter):
       def _process_array(kp, x):
         if not isinstance(x, jax.Array):
             return x
-            return x
-        
-        replica_axis = sharding.mesh.axis_names[self.replica_axis_index]
-
+        spec = x.sharding.spec
+        if not spec:
+            for shard in x.addressable_shards:
+                try:
+                    jax.block_until_ready(shard.data)
+                    return shard.data
+                except Exception:
+                    pass
+            raise RuntimeError("No live shards found for fully replicated array!")
         return get_active_pytree(x)
 
       active_state = jax.tree_util.tree_map_with_path(
