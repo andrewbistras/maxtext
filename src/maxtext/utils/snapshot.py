@@ -191,10 +191,6 @@ class Snapshotter(BaseSnapshotter):
       restored_state = jax.tree.map(_device_put_to_device, host_target_state, abstract_state)
       jax.block_until_ready(restored_state)
       
-      if popped_keys and isinstance(restored_state, dict):
-        for k, v in popped_keys.items():
-          restored_state[k] = v
-
     def rewrap_prng(restored_x, orig_abs_x):
       import jax.random
       if is_prng_key(orig_abs_x):
@@ -202,6 +198,10 @@ class Snapshotter(BaseSnapshotter):
       return restored_x
 
     restored_state = jax.tree.map(rewrap_prng, restored_state, original_abstract_state)
+
+    if popped_keys and isinstance(restored_state, dict):
+      for k, v in popped_keys.items():
+        restored_state[k] = v
 
     if reset_snapshot_state:
       with self._lock:
