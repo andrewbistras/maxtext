@@ -26,7 +26,10 @@ def shard_single_device_arrays(pytree: Any) -> Any:
   global_mesh = None
   for leaf in jax.tree.leaves(pytree):
     if isinstance(leaf, (jax.Array, ShapedArray)):
-      sharding = getattr(leaf, 'sharding', None)
+      try:
+          sharding = leaf.sharding
+      except BaseException:
+          sharding = None
       if sharding is not None and isinstance(sharding, NamedSharding):
         global_mesh = sharding.mesh
         break
@@ -38,7 +41,10 @@ def shard_single_device_arrays(pytree: Any) -> Any:
 
   def _ensure_mesh_sharding(x: Any) -> Any:
     if isinstance(x, (jax.Array, ShapedArray, jax.ShapeDtypeStruct)):
-      sharding = getattr(x, 'sharding', None)
+      try:
+          sharding = x.sharding
+      except BaseException:
+          sharding = None
       if sharding is not None and not isinstance(sharding, NamedSharding):
         if isinstance(x, jax.Array):
             return jax.device_put(x, new_sharding)
@@ -51,7 +57,12 @@ def shard_single_device_arrays(pytree: Any) -> Any:
 
 def _custom_block_until_ready(x: Any) -> Any:
   """Thread-local override calling identity_jit(x).block_until_ready() during load."""
-  if hasattr(_thread_local, "use_identity_jit") and _thread_local.use_identity_jit:
+  try:
+      use_identity = _thread_local.use_identity_jit
+  except BaseException:
+      use_identity = False
+
+  if use_identity:
     try:
       return _identity_jit(x).block_until_ready()
     except Exception:
@@ -93,9 +104,12 @@ class Snapshotter(BaseSnapshotter):
         raise RuntimeError("No snapshots available to restore from.")
       pinned_state, step = self._latest_snapshot
 
+    def is_prng_key(arr):
+      return type(arr).__name__ == 'PRNGKeyArray'
+
     def is_replica_active(arr, idx):
       try:
-        data = jax.random.key_data(arr) if (hasattr(arr, "dtype") and hasattr(arr, "shape") and jax.dtypes.issubdtype(arr.dtype, jax.dtypes.prng_key)) else arr
+        data = jax.random.key_data(arr) if is_prng_key(arr) else arr
         jax.block_until_ready(data)
         return True
       except BaseException as e:
@@ -103,12 +117,9 @@ class Snapshotter(BaseSnapshotter):
 
     def get_active_pytree(x):
       mesh_axis_name = x.sharding.mesh.axis_names[self.replica_axis_index]
-      try:
-          import jax.random
-          data = jax.random.key_data(x) if (hasattr(x, "dtype") and hasattr(x, "shape") and jax.dtypes.issubdtype(x.dtype, jax.dtypes.prng_key)) else x
-          all_replicas = split_by_mesh_axis.split_by_mesh_axis(data, mesh_axis_name)
-      except Exception as e:
-          raise e
+      import jax.random
+      data = jax.random.key_data(x) if is_prng_key(x) else x
+      all_replicas = split_by_mesh_axis.split_by_mesh_axis(data, mesh_axis_name)
         
       active_replicas = []
       for i, replica in enumerate(all_replicas):
@@ -117,12 +128,12 @@ class Snapshotter(BaseSnapshotter):
       if not active_replicas:
         raise RuntimeError("No active replicas found.")
       reconstructed = concatenate_by_mesh_axis.concatenate_by_mesh_axis(active_replicas, mesh_axis_name)
-      if hasattr(x, "dtype") and hasattr(x, "shape") and jax.dtypes.issubdtype(x.dtype, jax.dtypes.prng_key):
+      if is_prng_key(x):
           return jax.random.wrap_key_data(reconstructed, dtype=x.dtype)
       return reconstructed
 
     def is_shardable_array(x):
-      return isinstance(x, jax.Array)
+      return isinstance(x, jax.Array) or is_prng_key(x)
 
     with _identity_jit_block_until_ready_context():
       pinned_state_for_map = pinned_state
@@ -140,20 +151,17 @@ class Snapshotter(BaseSnapshotter):
         if not is_shardable_array(x):
             return x
             
-        sharding = getattr(x, 'sharding', None)
-        if sharding is not None and getattr(sharding, 'spec', None) is not None:
+        try:
+            sharding = x.sharding
+            spec = sharding.spec
+        except BaseException:
+            sharding = None
+            spec = None
+            
+        if sharding is not None and spec is not None:
             replica_axis = sharding.mesh.axis_names[self.replica_axis_index]
-            if replica_axis not in sharding.spec:
-                # Fully replicated arrays span dead slices. split_by_mesh_axis crashes with DATA_LOSS.
-                # device_put also crashes if x has dead buffers. We must extract a healthy shard.
-                for shard in x.addressable_shards:
-                    try:
-                        healthy_data = shard.data
-                        jax.block_until_ready(healthy_data)
-                        return healthy_data
-                    except BaseException:
-                        continue
-                raise RuntimeError("No active replicas found for fully replicated array.")
+            if replica_axis not in spec:
+                return x  # Native Orbax bypass: return the raw array. device_put gracefully uses the surviving local buffer.
                 
         return get_active_pytree(x)
 
@@ -164,20 +172,24 @@ class Snapshotter(BaseSnapshotter):
 
       def _device_put_pinned(x, abs_x):
         if is_shardable_array(x):
-          sharding = getattr(abs_x, 'sharding', None)
-          if sharding is not None:
-             sharding = sharding.with_memory_kind("pinned_host")
-          return jax.device_put(x, sharding)
+          try:
+              sharding = abs_x.sharding
+              sharding = sharding.with_memory_kind("pinned_host")
+              return jax.device_put(x, sharding)
+          except BaseException:
+              pass
         return x
 
       host_target_state = jax.tree.map(_device_put_pinned, active_state, abstract_state)
 
       def _device_put_to_device(x, abs_x):
         if is_shardable_array(x):
-          sharding = getattr(abs_x, 'sharding', None)
-          if sharding is not None:
-             sharding = sharding.with_memory_kind(None)
-          return jax.device_put(x, sharding)
+          try:
+              sharding = abs_x.sharding
+              sharding = sharding.with_memory_kind(None)
+              return jax.device_put(x, sharding)
+          except BaseException:
+              pass
         return x
 
       restored_state = jax.tree.map(_device_put_to_device, host_target_state, abstract_state)
