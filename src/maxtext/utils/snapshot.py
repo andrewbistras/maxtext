@@ -154,15 +154,6 @@ class Snapshotter(BaseSnapshotter):
       def _process_array(kp, x):
         if not isinstance(x, jax.Array):
             return x
-
-        try:
-            sharding = x.sharding
-            spec = sharding.spec
-        except BaseException:
-            sharding = None
-            spec = None
-
-        if sharding is None or spec is None:
             return x
         
         replica_axis = sharding.mesh.axis_names[self.replica_axis_index]
