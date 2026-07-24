@@ -196,6 +196,17 @@ class Snapshotter(BaseSnapshotter):
         return x
 
       restored_state = jax.tree.map(_device_put_to_device, host_target_state, abstract_state)
+      
+      # DEBUG: Pinpoint which array throws DATA_LOSS
+      leaves, _ = jax.tree_util.tree_flatten_with_path(restored_state)
+      for path, leaf in leaves:
+        if isinstance(leaf, jax.Array):
+          try:
+            jax.block_until_ready(leaf)
+          except Exception as e:
+            print(f"DEBUG: Array at path {path} threw error: {e}", flush=True)
+            print(f"DEBUG: Leaf sharding: {getattr(leaf, 'sharding', None)}", flush=True)
+            
       jax.block_until_ready(restored_state)
       
     def rewrap_prng(restored_x, orig_abs_x):
