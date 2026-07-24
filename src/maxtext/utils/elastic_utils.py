@@ -168,6 +168,15 @@ def get_local_batch_size(config) -> int:
   """Returns the local batch size based on the config."""
   return config.per_device_batch_size * get_devices_per_host(config)
 
+import re
+
+def _get_slice_index(d):
+  if hasattr(d, "slice_index"):
+    return d.slice_index
+  match = re.search(r"slice=(\d+)", repr(d))
+  if match:
+    return int(match.group(1))
+  return 0
 
 def live_devices(config=None):
   """Returns the list of live devices."""
@@ -178,16 +187,16 @@ def live_devices(config=None):
   if elastic_manager is not None:
     # Filter devices that are in active slices
     active_devices = [
-        d for d in jax.devices() if d is not None and (d.slice_index if hasattr(d, "slice_index") else 0) in elastic_manager.active_slice_indices
+        d for d in jax.devices() if d is not None and _get_slice_index(d) in elastic_manager.active_slice_indices
     ]
-    return sorted(active_devices, key=lambda d: ((d.slice_index if hasattr(d, "slice_index") else 0), (d.coords if hasattr(d, "coords") else ())))
+    return sorted(active_devices, key=lambda d: (_get_slice_index(d), getattr(d, "coords", ())))
   
   return [d for d in jax.devices() if d is not None]
 
 
 def live_slice_indices(config) -> set[int]:
   """Returns the set of live slice indices."""
-  return {(d.slice_index if hasattr(d, "slice_index") else 0) for d in live_devices(config) if d is not None}
+  return {_get_slice_index(d) for d in live_devices(config) if d is not None}
 
 
 def get_devices_per_host(config):

@@ -1716,10 +1716,10 @@ def train_loop(config, recorder, state=None):
 
         except jax.errors.JaxRuntimeError as e:
           if config.elastic_enabled and (
-              elastic.is_error_due_to_slice_down(e) or "UNAVAILABLE" in str(e)
+              elastic.is_error_due_to_slice_down(e) or "UNAVAILABLE" in str(e) or "DATA_LOSS" in str(e)
           ):
             # Slice Failure Recovery
-            _logger.exception(
+            _logger.error(
                 "[!] Elastic event detected around step %d", python_vars["step"]
             )
             recover(jax_device_state, python_vars, immutable_data)

@@ -52,7 +52,8 @@ def _build_global_shape_and_sharding(
 ) -> tuple[tuple[int, ...], NamedSharding]:
   sharding = NamedSharding(global_mesh, PartitionSpec(global_mesh.axis_names))
 
-  global_shape = (jax.process_count() * local_shape[0],) + local_shape[1:]
+  process_count = len(set(d.process_index for d in global_mesh.devices))
+  global_shape = (process_count * local_shape[0],) + local_shape[1:]
 
   return global_shape, sharding
 

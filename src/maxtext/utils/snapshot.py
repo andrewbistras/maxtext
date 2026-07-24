@@ -149,14 +149,6 @@ class Snapshotter(BaseSnapshotter):
       def _process_array(kp, x):
         if not isinstance(x, jax.Array):
             return x
-        spec = x.sharding.spec
-        replica_axis = x.sharding.mesh.axis_names[self.replica_axis_index]
-        if replica_axis not in spec:
-            for shard in x.addressable_shards:
-                shard_slice = shard.device.slice_index if hasattr(shard.device, "slice_index") else 0
-                if shard_slice in active_slices:
-                    return shard.data
-            raise RuntimeError("No live shards found for fully replicated array!")
         return get_active_pytree(x)
 
       active_state = jax.tree_util.tree_map_with_path(
@@ -187,17 +179,6 @@ class Snapshotter(BaseSnapshotter):
         return x
 
       restored_state = jax.tree.map(_device_put_to_device, host_target_state, abstract_state)
-      
-      # DEBUG: Pinpoint which array throws DATA_LOSS
-      leaves, _ = jax.tree_util.tree_flatten_with_path(restored_state)
-      for path, leaf in leaves:
-        if isinstance(leaf, jax.Array):
-          try:
-            jax.block_until_ready(leaf)
-          except Exception as e:
-            print(f"DEBUG: Array at path {path} threw error: {e}", flush=True)
-            print(f"DEBUG: Leaf sharding: {getattr(leaf, 'sharding', None)}", flush=True)
-            
       jax.block_until_ready(restored_state)
       
     def rewrap_prng(restored_x, orig_abs_x):
