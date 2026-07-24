@@ -164,9 +164,8 @@ class Snapshotter(BaseSnapshotter):
         if sharding is None or spec is None:
             return x
         
-        try:
-            _ = sharding.mesh
-        except BaseException:
+        replica_axis = sharding.mesh.axis_names[self.replica_axis_index]
+        if replica_axis not in spec:
             return x
 
         return get_active_pytree(x)
