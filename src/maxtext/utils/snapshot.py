@@ -125,7 +125,8 @@ class Snapshotter(BaseSnapshotter):
       try:
         jax.block_until_ready(arr)
         return True
-      except BaseException:
+      except BaseException as e:
+        print(f"DEBUG: Replica {idx} failed block_until_ready with: {e}", flush=True)
         return False
 
     def get_active_pytree(x):
