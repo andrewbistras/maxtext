@@ -15,11 +15,14 @@
 
 """MoE related Layers."""
 
+import contextlib
+import contextvars
+import dataclasses
 import enum
 import functools
 import math
 import random
-from typing import Iterable, Optional, Tuple, Union
+from typing import Any, Callable, Iterable, Optional, Tuple, Union
 
 from aqt.jax.v2 import aqt_tensor as aqt
 from flax import nnx
@@ -90,6 +93,93 @@ class RouteOutput:
   bias_updates: Optional[jax.Array]
   # Shape [local experts], tracks number of local tokens routed to every local expert.
   local_group_sizes: Optional[jax.Array] = None
+
+
+@struct.dataclass
+class ExpertTapInputs:
+  """What an expert tap reads on one expert-parallel shard, inside the routed shard_map.
+
+  ``rows`` is the ``wo`` grouped-matmul output in local-expert order, read through a
+  stop-gradient before the unsort. Only its first ``sum(group_sizes)`` rows are real.
+  The rest are uninitialized on TPU: skip them by group metadata, never by
+  multiplying with ``weights``.
+  """
+
+  # [buffer_rows, hidden]: jax.lax.stop_gradient(intermediate_output).
+  rows: jax.Array
+  # [local experts] int32: rows per local expert, in row order (routing.group_sizes).
+  group_sizes: jax.Array
+  # [buffer_rows] float32: the row's bf16 router weight, exactly, where its token's mask is
+  # True and 0 where it is False; 0 past the valid prefix.
+  weights: jax.Array
+  routing: RouteOutput
+  route_metadata: RouteMetadata
+  # Sends one value per (token, slot), laid out like routing.weights on the home shard,
+  # to the row that holds that slot's expert output: [buffer_rows], 0 past the valid prefix.
+  dispatch: Callable[[jax.Array], jax.Array] = struct.field(pytree_node=False)
+
+
+@dataclasses.dataclass(frozen=True, eq=False)
+class ExpertTap:
+  """A forward-only read of one RoutedMoE call's expert-order rows.
+
+  ``fn(inputs, operands)`` runs on every expert-parallel shard inside the routed
+  shard_map, right after the ``wo`` grouped matmul and its bias add, with an
+  ``ExpertTapInputs`` and the shard-local views of ``operands``. It must not alias or
+  write ``inputs.rows``, and it must not read global arrays from its closure: state
+  enters only through ``operands``. ``collect`` receives ``fn``'s outputs, global and
+  sharded by ``output_specs``, after the shard_map returns and in the same trace.
+  Nothing in the model depends on them.
+  """
+
+  fn: Callable[[ExpertTapInputs, Any], Any]
+  # [batch, sequence] bool, sharded like the routed inputs. False gives the token weight 0.
+  token_mask: jax.Array
+  collect: Callable[[Any], None]
+  operands: Any = ()
+  # PartitionSpec pytree over mesh axis names, a prefix of ``operands``.
+  operand_specs: Any = ()
+  # PartitionSpec pytree over mesh axis names for ``fn``'s outputs.
+  output_specs: Any = ()
+
+
+_EXPERT_TAP_SCOPE: contextvars.ContextVar = contextvars.ContextVar("maxtext_expert_tap_scope", default=None)
+
+
+@contextlib.contextmanager
+def expert_tap_scope(taps: Iterable[tuple["RoutedMoE", ExpertTap]]):
+  """Install expert taps on specific RoutedMoE modules while one forward is traced.
+
+  ``taps`` holds ``(routed_moe, tap)`` pairs. Inside the scope, a RoutedMoE call given
+  no ``expert_tap`` argument uses the tap installed for that exact module object, so a
+  caller can tap layers it reaches only through unmodified decoder code. Every
+  installed tap must fire exactly once before the scope exits, or the scope raises.
+  Scopes do not nest.
+
+  Open the scope inside the traced function, around calls that are traced there.
+  A tap fires while its RoutedMoE call is traced: a call served from a cached trace
+  fires nothing, so the scope raises, and a call traced under remat or scan hands
+  ``collect`` values that cannot leave that transform.
+  """
+  if _EXPERT_TAP_SCOPE.get() is not None:
+    raise RuntimeError("expert tap scopes do not nest")
+  entries = {}
+  for module, tap in taps:
+    if not isinstance(module, RoutedMoE):
+      raise TypeError(f"expert taps attach to RoutedMoE modules, got {type(module).__name__}")
+    if not isinstance(tap, ExpertTap):
+      raise TypeError(f"expected an ExpertTap, got {type(tap).__name__}")
+    if id(module) in entries:
+      raise ValueError("a RoutedMoE module can carry at most one expert tap")
+    entries[id(module)] = [module, tap, 0]
+  token = _EXPERT_TAP_SCOPE.set(entries)
+  try:
+    yield
+  finally:
+    _EXPERT_TAP_SCOPE.reset(token)
+  unfired = sum(1 for _, _, fired in entries.values() if fired != 1)
+  if unfired:
+    raise RuntimeError(f"{unfired} of {len(entries)} scoped expert taps did not fire exactly once")
 
 
 def _sort_activations(
@@ -1314,8 +1404,12 @@ class RoutedMoE(nnx.Module):
       wo_bias,
       input_ids=None,
       return_selected_outputs=False,
+      *,
+      expert_tap=None,
   ):
     """Perform sparse matrix multiplication of inputs and Experts."""
+    if expert_tap is not None:
+      self._check_expert_tap(expert_tap, inputs)
 
     def jax_ragged_dot_gmm(inputs, kernel, tiling, group_sizes, expert_assignments, padding_amount):
       """Execute jax.lax.ragged_dot, with potential quantization"""
@@ -1558,6 +1652,8 @@ class RoutedMoE(nnx.Module):
         decoder_tokens_pspec,
     ) = get_routed_moe_shardings(is_batch_sharded_by_expert, input_ids is not None)
     w0_pspec, w1_pspec, wo_pspec = maybe_aqt_partition(w0_kernel, w0_pspec, w1_kernel, w1_pspec, wo_kernel, wo_pspec)
+    if expert_tap is not None and self.get_expert_parallelism_size() > 1 and not is_batch_sharded_by_expert:
+      raise ValueError("expert_tap requires the routed batch to be sharded by expert")
 
     def route(x, logits, pre_bias_logits, rngs, input_ids=None):
       """Performs both across device and within device token routing/sorting"""
@@ -1848,6 +1944,70 @@ class RoutedMoE(nnx.Module):
           axis_name=self._expert_parallelism_name,
       )
 
+    def dispatch_to_expert_rows(values, routing, route_metadata, buffer_rows):
+      """Send one value per (token, slot) to the expert-order row holding that slot's output.
+
+      ``values`` has routing.weights's [batch, sequence, top_k] layout on the home shard.
+      It takes the forward all-to-all's own permutation (sorted_selected_experts), offsets
+      and local order (local_sorted_indices), so the result is aligned with
+      intermediate_output: [buffer_rows], zero past the valid prefix.
+      """
+      if tuple(values.shape) != tuple(routing.weights.shape):
+        raise ValueError(
+            f"expert tap dispatch takes one value per (token, slot) shaped {tuple(routing.weights.shape)}, "
+            f"got {tuple(values.shape)}"
+        )
+      sent = jnp.ravel(values)[routing.sorted_selected_experts]
+      num_ep = self.get_expert_parallelism_size()
+      if num_ep == 1:
+        if sent.shape[0] != buffer_rows:
+          raise ValueError("expert tap rows do not match the routed assignments")
+        return sent
+      input_offsets, send_sizes, output_offsets, recv_sizes = RoutedMoE.get_all_to_all_params(
+          route_metadata.all_shards_group_sizes,
+          route_metadata.expert_shard_id,
+          num_ep,
+      )
+      received = jax.lax.ragged_all_to_all(
+          sent,
+          jnp.zeros((buffer_rows,), dtype=sent.dtype),
+          input_offsets,
+          send_sizes,
+          output_offsets,
+          recv_sizes,
+          axis_name=self._expert_parallelism_name,
+      )
+      return received[route_metadata.local_sorted_indices]
+
+    def run_expert_tap(intermediate_output, routing, route_metadata, token_mask, operands):
+      """Hand the tap a stop-gradient view of the expert-order rows and their weights."""
+      with jax.named_scope("expert_tap"):
+        dispatch = functools.partial(
+            dispatch_to_expert_rows,
+            routing=routing,
+            route_metadata=route_metadata,
+            buffer_rows=intermediate_output.shape[0],
+        )
+        router_weights = jax.lax.stop_gradient(routing.weights)
+        if router_weights.dtype != jnp.bfloat16:
+          raise ValueError(f"expert_tap moves bf16 router weights, got {router_weights.dtype}")
+        # Move the weight's bf16 bits, widened to 32 bits. The bitcast pins the rounded
+        # bf16 value the model combines with; a float convert here lets XLA's
+        # excess-precision rewrites substitute the unrounded quotient of the top-k
+        # renormalisation.
+        bits = jax.lax.bitcast_convert_type(router_weights, jnp.uint16).astype(jnp.uint32)
+        bits = jnp.where(token_mask[..., None], bits, jnp.zeros((), jnp.uint32))
+        weights = jax.lax.bitcast_convert_type(dispatch(bits) << 16, jnp.float32)
+        tap_inputs = ExpertTapInputs(
+            rows=jax.lax.stop_gradient(intermediate_output),
+            group_sizes=routing.group_sizes,
+            weights=weights,
+            routing=routing,
+            route_metadata=route_metadata,
+            dispatch=dispatch,
+        )
+        return expert_tap.fn(tap_inputs, operands)
+
     sparse_out_specs = (
         self._logical_to_mesh_axes((batch_logical_axis, "activation_norm_length", "activation_embed")),
         P(),  # Handle None or replicate the output
@@ -1859,6 +2019,15 @@ class RoutedMoE(nnx.Module):
               (batch_logical_axis, "activation_norm_length", None, "activation_embed")
           ),
       )
+    tap_in_specs = ()
+    tap_operands = ()
+    if expert_tap is not None:
+      tap_in_specs = (
+          self._logical_to_mesh_axes((batch_logical_axis, "activation_norm_length")),
+          expert_tap.operand_specs,
+      )
+      tap_operands = (expert_tap.token_mask, expert_tap.operands)
+      sparse_out_specs += (expert_tap.output_specs,)
 
     @functools.partial(
         jax.shard_map,
@@ -1875,12 +2044,13 @@ class RoutedMoE(nnx.Module):
             wo_bias_pspec,
             decoder_tokens_pspec,
             P(),  # Replicate the input key
-        ),
+        )
+        + tap_in_specs,
         out_specs=sparse_out_specs,
         check_vma=self.config.check_vma,
     )
     def sparse_matmul_route_and_compute(
-        x, logits, pre_bias_logits, w0, w1, wo, w0_bias, w1_bias, wo_bias, sharded_input_ids, rngs
+        x, logits, pre_bias_logits, w0, w1, wo, w0_bias, w1_bias, wo_bias, sharded_input_ids, rngs, *tap_args
     ):
       batch_size, sequence_length, _ = x.shape
       x, routing, route_metadata = route(x, logits, pre_bias_logits, rngs, input_ids=sharded_input_ids)
@@ -1905,6 +2075,9 @@ class RoutedMoE(nnx.Module):
       if self.config.mlp_bias:
         intermediate_output = intermediate_output + wo_bias
       intermediate_output = adc.checkpoint_name(adc.checkpoint_name(intermediate_output, "mlpwo"), "moe_mlpwo")
+      tap_result = ()
+      if expert_tap is not None:
+        tap_result = (run_expert_tap(intermediate_output, routing, route_metadata, *tap_args),)
 
       if self.config.use_ring_of_experts:
         # Unsort and deduplicate the outputs locally.
@@ -1958,8 +2131,8 @@ class RoutedMoE(nnx.Module):
 
       if return_selected_outputs:
         output, selected_outputs = output
-        return output, routing.lb_loss, routing.bias_updates, selected_outputs
-      return output, routing.lb_loss, routing.bias_updates
+        return output, routing.lb_loss, routing.bias_updates, selected_outputs, *tap_result
+      return output, routing.lb_loss, routing.bias_updates, *tap_result
 
     if self.config.moe_fsdp_use_two_stage_all_gather:
       # Unshard on fsdp axis
@@ -2003,7 +2176,7 @@ class RoutedMoE(nnx.Module):
     if wo_bias is not None:
       wo_bias = self._maybe_shard_with_pspec(wo_bias, wo_bias_pspec)
 
-    return sparse_matmul_route_and_compute(
+    result = sparse_matmul_route_and_compute(
         inputs,
         gate_logits,
         pre_bias_logits,
@@ -2015,7 +2188,12 @@ class RoutedMoE(nnx.Module):
         wo_bias,
         input_ids,
         self.rngs,
+        *tap_operands,
     )
+    if expert_tap is None:
+      return result
+    expert_tap.collect(result[-1])
+    return result[:-1]
 
   def reshape_and_update_weights(self, weights, indices):
     """reshape and update weights."""
@@ -2654,6 +2832,52 @@ class RoutedMoE(nnx.Module):
     wo_kernel = max_utils.unbox_logicallypartioned(wo_kernel)
     return w0_kernel, w1_kernel, wo_kernel
 
+  def _scoped_expert_tap(self) -> ExpertTap | None:
+    """Return the tap an active expert_tap_scope installed for this module, if any."""
+    entries = _EXPERT_TAP_SCOPE.get()
+    entry = None if entries is None else entries.get(id(self))
+    if entry is None or entry[0] is not self:
+      return None
+    entry[2] += 1
+    if entry[2] > 1:
+      raise RuntimeError("a scoped expert tap fired more than once")
+    return entry[1]
+
+  def _check_expert_tap(self, expert_tap: ExpertTap, inputs: jax.Array) -> None:
+    """Fail closed unless the tap is well formed and the routed path is qualified."""
+    if not isinstance(expert_tap, ExpertTap):
+      raise TypeError(f"expert_tap must be an ExpertTap, got {type(expert_tap).__name__}")
+    if not callable(expert_tap.fn) or not callable(expert_tap.collect):
+      raise TypeError("expert_tap.fn and expert_tap.collect must be callable")
+    cfg = self.config
+    unsupported = []
+    if jnp.dtype(self.dtype) != jnp.bfloat16:
+      unsupported.append("router weights are not bfloat16")
+    if cfg.decoder_block != ctypes.DecoderBlockType.GEMMA4:
+      unsupported.append("decoder_block is not Gemma 4")
+    if cfg.attention == "vllm_rpa":
+      unsupported.append("fused-vLLM attention")
+    if not cfg.sparse_matmul:
+      unsupported.append("dense MoE")
+    if cfg.use_ring_of_experts:
+      unsupported.append("ring of experts")
+    if cfg.ragged_buffer_factor > 0.0:
+      unsupported.append("potentially truncating ragged buffer")
+    if self.get_tensor_parallelism_size() != 1:
+      unsupported.append("tensor parallelism != 1")
+    if self.is_hash_routing:
+      unsupported.append("hash routing")
+    if quantizations.in_serve_mode(self.quant):
+      unsupported.append("serving quantization")
+    if unsupported:
+      raise ValueError("expert_tap is not qualified for this routed MoE path: " + ", ".join(unsupported))
+    mask = expert_tap.token_mask
+    if getattr(mask, "dtype", None) != jnp.bool_ or tuple(mask.shape) != tuple(inputs.shape[:2]):
+      raise ValueError(
+          f"expert_tap.token_mask must be bool with shape {tuple(inputs.shape[:2])}, got "
+          f"{getattr(mask, 'dtype', None)} {tuple(getattr(mask, 'shape', ()))}"
+      )
+
   def __call__(
       self,
       inputs: jax.Array,
@@ -2661,6 +2885,8 @@ class RoutedMoE(nnx.Module):
       gate_inputs: jax.Array | None = None,
       out_sharding: NamedSharding | None = None,
       return_selected_outputs: bool = False,
+      *,
+      expert_tap: ExpertTap | None = None,
   ) -> (
       tuple[jax.Array, Optional[jax.Array], Optional[jax.Array]]
       | tuple[jax.Array, Optional[jax.Array], Optional[jax.Array], jax.Array]
@@ -2676,6 +2902,11 @@ class RoutedMoE(nnx.Module):
       return_selected_outputs: Return each selected expert's raw output before
         router weighting. This auxiliary path is qualified only for Gemma 4's
         dropless, non-ring sparse path with tensor parallelism 1.
+      expert_tap: Optional ExpertTap that reads the expert-order rows after the
+        ``wo`` grouped matmul. Inside ``expert_tap_scope`` the tap installed for this
+        module is used when none is passed. The return value is unchanged; the tap's
+        outputs go to ``expert_tap.collect``. Qualified for the same path as
+        ``return_selected_outputs``, with bf16 router weights.
 
     Returns:
       A tuple containing the MoE output, the load balance loss (if applicable),
@@ -2706,6 +2937,13 @@ class RoutedMoE(nnx.Module):
             "return_selected_outputs=True is not qualified for this routed MoE path: "
             + ", ".join(unsupported)
         )
+    scoped_tap = self._scoped_expert_tap()
+    if scoped_tap is not None:
+      if expert_tap is not None:
+        raise ValueError("expert_tap was passed to a RoutedMoE call that an expert_tap_scope also taps")
+      expert_tap = scoped_tap
+    if expert_tap is not None:
+      self._check_expert_tap(expert_tap, inputs)
 
     inputs = inputs.astype(cfg.dtype)
     gate_dtype = jnp.float32 if cfg.float32_gate_logits else cfg.dtype
@@ -2776,6 +3014,7 @@ class RoutedMoE(nnx.Module):
           wo_bias,
           input_ids,
           return_selected_outputs=return_selected_outputs,
+          expert_tap=expert_tap,
       )
       if return_selected_outputs:
         return sparse_result
